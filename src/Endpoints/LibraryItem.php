@@ -365,7 +365,12 @@ class LibraryItem extends WP_REST_Controller {
 
 		// Only provide file info on creation.
 		if ( ! $item_id ) {
-			$basename  = basename( $file_params['name'] );
+			$basename = $this->validate_bp_group_document_upload( $file_params );
+			if ( is_wp_error( $basename ) ) {
+				$retval['message'] = $basename->get_error_message();
+				return $retval;
+			}
+
 			$doc->file = $basename;
 
 			// Ensure uniqueness.
@@ -382,7 +387,8 @@ class LibraryItem extends WP_REST_Controller {
 			}
 
 			if ( ! move_uploaded_file( $file_params['tmp_name'], $file_path ) ) {
-				$error_message = 'There was a problem saving your file, please try again.';
+				$retval['message'] = 'There was a problem saving your file, please try again.';
+				return $retval;
 			}
 		}
 
@@ -438,6 +444,61 @@ class LibraryItem extends WP_REST_Controller {
 		}
 
 		return $retval;
+	}
+
+	/**
+	 * Validates an uploaded file for a BP Group Document.
+	 *
+	 * The extension must be in the bp-group-documents whitelist, must not be in our
+	 * list of always-forbidden extensions, and the file contents must match the extension.
+	 *
+	 * @param array $file_params Item from $_FILES.
+	 * @return string|\WP_Error Sanitized file basename on success.
+	 */
+	protected function validate_bp_group_document_upload( $file_params ) {
+		$invalid_type = new \WP_Error( 'invalid_file_type', 'The type of document submitted is not allowed.' );
+
+		if ( empty( $file_params['name'] ) || empty( $file_params['tmp_name'] ) || ! is_uploaded_file( $file_params['tmp_name'] ) ) {
+			return new \WP_Error( 'no_file', 'There was a problem; no file was found for the upload.' );
+		}
+
+		// sanitize_file_name() also neutralizes inner extensions, eg 'foo.php.jpg' => 'foo.php_.jpg'.
+		$basename  = sanitize_file_name( wp_basename( $file_params['name'] ) );
+		$extension = strtolower( pathinfo( $basename, PATHINFO_EXTENSION ) );
+		if ( ! $extension ) {
+			return $invalid_type;
+		}
+
+		// These can execute on the server or in the browser when served from the uploads directory.
+		$forbidden_extensions = [ 'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'pht', 'phtml', 'phar', 'pl', 'py', 'cgi', 'asp', 'aspx', 'jsp', 'sh', 'exe', 'htaccess', 'htm', 'html', 'shtml', 'xhtml', 'xht', 'xml', 'svg', 'svgz', 'js', 'mjs', 'swf' ];
+		if ( in_array( $extension, $forbidden_extensions, true ) ) {
+			return $invalid_type;
+		}
+
+		$valid_formats = get_option( 'bp_group_documents_valid_file_formats' );
+		$valid_formats = array_filter( array_map( 'trim', explode( ',', strtolower( (string) $valid_formats ) ) ) );
+		if ( ! in_array( $extension, $valid_formats, true ) ) {
+			return $invalid_type;
+		}
+
+		// Restrict the mime map to whitelisted extensions, and verify the file contents match.
+		$mimes = [];
+		foreach ( wp_get_mime_types() as $exts => $mime ) {
+			if ( array_intersect( explode( '|', $exts ), $valid_formats ) ) {
+				$mimes[ $exts ] = $mime;
+			}
+		}
+
+		$check = wp_check_filetype_and_ext( $file_params['tmp_name'], $basename, $mimes );
+		if ( empty( $check['ext'] ) || empty( $check['type'] ) ) {
+			return $invalid_type;
+		}
+
+		if ( ! empty( $check['proper_filename'] ) ) {
+			$basename = $check['proper_filename'];
+		}
+
+		return $basename;
 	}
 
 	protected function delete_bp_group_document( $item_id ) {
