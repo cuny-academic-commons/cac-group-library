@@ -312,6 +312,25 @@ class LibraryItem extends WP_REST_Controller {
 		return $retval;
 	}
 
+	/**
+	 * Sets the 'file' column for an existing BP Group Documents document.
+	 *
+	 * @param int    $doc_id   Document ID.
+	 * @param string $basename File basename.
+	 * @return int|false Number of rows updated, or false on error.
+	 */
+	protected function set_bp_group_document_file( $doc_id, $basename ) {
+		global $wpdb;
+
+		return $wpdb->update(
+			buddypress()->group_documents->table_name,
+			[ 'file' => $basename ],
+			[ 'id' => (int) $doc_id ],
+			[ '%s' ],
+			[ '%d' ]
+		);
+	}
+
 	protected function save_bp_group_document( $params, $file_params ) {
 		$retval = [
 			'success' => false,
@@ -357,14 +376,20 @@ class LibraryItem extends WP_REST_Controller {
 
 		$doc = new BP_Group_Documents( $doc_id );
 
+		// When editing, a file is optional. If one is provided, it replaces the existing file.
+		$is_new_file   = ! $item_id || ! empty( $file_params['tmp_name'] );
+		$is_replace    = $item_id && $is_new_file;
+		$old_file      = $is_replace ? $doc->file : '';
+		$old_file_path = $old_file ? $doc->get_path( 1 ) : null;
+
 		$doc->user_id     = get_current_user_id();
 		$doc->group_id    = $params['groupId'];
 		$doc->name        = $params['title'];
 		$doc->description = $params['description'];
 		$doc->featured    = false;
 
-		// Only provide file info on creation.
-		if ( ! $item_id ) {
+		$file_path = null;
+		if ( $is_new_file ) {
 			$basename = $this->validate_bp_group_document_upload( $file_params );
 			if ( is_wp_error( $basename ) ) {
 				$retval['message'] = $basename->get_error_message();
@@ -392,10 +417,33 @@ class LibraryItem extends WP_REST_Controller {
 			}
 		}
 
+		/*
+		 * BP_Group_Documents::save() only writes the 'file' column on insert, so
+		 * on replacement we update it ourselves. This must happen before save(),
+		 * because save() triggers the library sync, which reads from the DB.
+		 */
+		if ( $is_replace ) {
+			$this->set_bp_group_document_file( $doc->id, $doc->file );
+		}
+
 		$saved = $doc->save( false );
 
 		if ( ! $saved ) {
+			// Roll back the replacement, so that the doc still points to its old file.
+			if ( $is_replace ) {
+				$this->set_bp_group_document_file( $doc->id, $old_file );
+
+				if ( $file_path && file_exists( $file_path ) ) {
+					unlink( $file_path );
+				}
+			}
+
 			return $retval;
+		}
+
+		// The old file is no longer referenced by the document, so remove it.
+		if ( $old_file_path && $old_file_path !== $file_path && file_exists( $old_file_path ) ) {
+			unlink( $old_file_path );
 		}
 
 		do_action( 'bp_group_documents_add_success', $doc );
